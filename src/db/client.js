@@ -155,17 +155,6 @@ async function shutdown() {
   }
 }
 
-// Graceful shutdown on SIGTERM/SIGINT
-process.on('SIGTERM', async () => {
-  await shutdown();
-  process.exit(0);
-});
-
-process.on('SIGINT', async () => {
-  await shutdown();
-  process.exit(0);
-});
-
 module.exports = {
   pool,
   healthCheck,

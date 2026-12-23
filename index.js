@@ -5,20 +5,22 @@ const { verifyJwtBearer } = require('./src/middleware/jwt-auth');
 const {
   buildGitHubPullRequestEventPayload,
   buildMetadataFromRequest,
+  closeEventQueue,
   enqueueEvent,
   validateRedisConfig
 } = require('./src/queue');
 const { storeRawEvent, fetchRawEvent } = require('./src/queue/raw-event-store');
 const { registerMetrics } = require('./src/metrics/metrics');
-const { enforceIdempotency } = require('./src/middleware/idempotency');
+const { enforceIdempotency, closeRedisClient: closeIdempotencyRedis } = require('./src/middleware/idempotency');
 const { logger } = require('./src/logger');
-const { startConfigPoller, getConfigSyncHealth } = require('./src/services/config-poller');
+const { startConfigPoller, stopConfigPoller, getConfigSyncHealth } = require('./src/services/config-poller');
 const {
   publicRateLimiter,
   authenticatedRateLimiter,
+  closeRedisClient: closeRateLimitRedis,
 } = require('./src/middleware/rateLimit');
 const { runMigrations } = require('./src/db/run-migrations');
-const { healthCheck: dbHealthCheck, getPoolMetrics } = require('./src/db/client');
+const { healthCheck: dbHealthCheck, getPoolMetrics, shutdown: shutdownDbPool } = require('./src/db/client');
 const { sendError } = require('./src/utils/http-errors');
 
 function createApp(options = {}) {
@@ -140,6 +142,85 @@ function createApp(options = {}) {
   return app;
 }
 
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 30_000;
+
+function closeHttpServer(server) {
+  return new Promise((resolve, reject) => {
+    if (!server || !server.listening) {
+      resolve();
+      return;
+    }
+
+    server.close(err => {
+      if (err && err.code !== 'ERR_SERVER_NOT_RUNNING') {
+        reject(err);
+        return;
+      }
+      resolve();
+    });
+
+    if (typeof server.closeIdleConnections === 'function') {
+      server.closeIdleConnections();
+    }
+  });
+}
+
+function createGracefulShutdown(server, options = {}) {
+  const stopPoller = options.stopConfigPoller || stopConfigPoller;
+  const closeQueue = options.closeEventQueue || closeEventQueue;
+  const closeIdempotency = options.closeIdempotencyRedis || closeIdempotencyRedis;
+  const closeRateLimit = options.closeRateLimitRedis || closeRateLimitRedis;
+  const closeDbPool = options.shutdownDbPool || shutdownDbPool;
+  const log = options.logger || logger;
+  const exit = options.exit || process.exit;
+  const parsedTimeout = Number.parseInt(process.env.SHUTDOWN_TIMEOUT_MS || '', 10);
+  const timeoutMs = options.timeoutMs !== undefined
+    ? options.timeoutMs
+    : (Number.isInteger(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : DEFAULT_SHUTDOWN_TIMEOUT_MS);
+
+  let closing = false;
+  let shutdownPromise = null;
+
+  return function shutdown(signal) {
+    if (closing) {
+      return shutdownPromise;
+    }
+
+    closing = true;
+    log.info({ signal }, '[server] Shutdown initiated');
+
+    const forceExitTimer = setTimeout(() => {
+      log.error({ signal, timeoutMs }, '[server] Graceful shutdown timed out; forcing exit');
+      exit(1);
+    }, timeoutMs);
+    if (typeof forceExitTimer.unref === 'function') {
+      forceExitTimer.unref();
+    }
+
+    shutdownPromise = (async () => {
+      try {
+        await closeHttpServer(server);
+        stopPoller();
+        await Promise.all([
+          closeQueue(),
+          closeIdempotency(),
+          closeRateLimit(),
+          closeDbPool(),
+        ]);
+        clearTimeout(forceExitTimer);
+        log.info({ signal }, '[server] Shutdown complete');
+        exit(0);
+      } catch (error) {
+        clearTimeout(forceExitTimer);
+        log.error({ signal, error: error.message }, '[server] Shutdown failed');
+        exit(1);
+      }
+    })();
+
+    return shutdownPromise;
+  };
+}
+
 async function startServer() {
   // Run database migrations before accepting connections
   try {
@@ -170,11 +251,23 @@ async function startServer() {
     logger.info({ port }, 'server listening');
   });
 
+  const shutdown = createGracefulShutdown(server);
+  const onSigterm = () => shutdown('SIGTERM');
+  const onSigint = () => shutdown('SIGINT');
+
+  process.on('SIGTERM', onSigterm);
+  process.on('SIGINT', onSigint);
+  server.once('close', () => {
+    process.off('SIGTERM', onSigterm);
+    process.off('SIGINT', onSigint);
+  });
+
   return server;
 }
 
 module.exports = {
   createApp,
+  createGracefulShutdown,
   startServer
 };
 
